@@ -216,17 +216,166 @@ server.registerTool(
   }),
 );
 
+// ---- Login y pedidos ----
+
+const publicUser = (u) =>
+  u ? { name: [u.name, u.last_name ?? u.lastname].filter(Boolean).join(" ") || undefined, email: u.email } : null;
+
 server.registerTool(
-  "new_cart",
+  "login_start",
   {
-    title: "Empezar un carrito nuevo",
+    title: "Iniciar sesión (paso 1)",
     description:
-      "Descarta la sesión actual y arranca un carrito vacío nuevo (el anterior sigue accesible por su link).",
+      "Pide a Abasto Virtual que envíe un código de verificación de 6 dígitos al email del usuario. " +
+      "Usar solo con el email que el usuario dio. Después pedirle el código y llamar a login_verify.",
+    inputSchema: { email: z.string().email() },
+  },
+  wrap(async ({ email }) => {
+    const r = await client.sendLoginCode(email);
+    if (r.success === false) throw new Error(r.message ?? "No se pudo enviar el código");
+    return json({ sent: true, message: r.message ?? "Código enviado. Pedile al usuario el código de 6 dígitos." });
+  }),
+);
+
+server.registerTool(
+  "login_verify",
+  {
+    title: "Iniciar sesión (paso 2)",
+    description: "Verifica el código de 6 dígitos que recibió el usuario por email e inicia la sesión.",
+    inputSchema: { email: z.string().email(), code: z.string().regex(/^\d{6}$/, "Debe tener 6 dígitos") },
+  },
+  wrap(async ({ email, code }) => {
+    const r = await client.verifyLoginCode(email, code);
+    if (!r.success) throw new Error(r.message ?? "Código inválido");
+    // Confirmar que la sesión realmente da acceso a la cuenta (no solo al checkout).
+    let props = null;
+    try {
+      props = await client.getOrdersPage();
+    } catch (e) {
+      if (e?.name !== "NotLoggedInError") throw e;
+    }
+    return json({
+      logged_in: Boolean(props?.auth?.user),
+      user: publicUser(props?.auth?.user ?? r.user),
+      ...(props?.cartConflict ? { cart_conflict: props.cartConflict } : {}),
+      ...(props ? {} : { warning: "El código se verificó pero el sitio no dio acceso a 'Mis compras' con esta sesión." }),
+    });
+  }),
+);
+
+server.registerTool(
+  "whoami",
+  {
+    title: "Usuario actual",
+    description: "Indica si hay sesión iniciada y con qué cuenta.",
     inputSchema: {},
+    annotations: { readOnlyHint: true },
+  },
+  wrap(async () => {
+    const u = await client.whoami();
+    return json(u ? { logged_in: true, user: publicUser(u) } : { logged_in: false });
+  }),
+);
+
+server.registerTool(
+  "logout",
+  {
+    title: "Cerrar sesión",
+    description: "Borra la sesión guardada (cookies) de este servidor. El carrito actual se pierde salvo por su link.",
+    inputSchema: {},
+    annotations: { destructiveHint: true },
   },
   wrap(async () => {
     client.resetSession();
-    return json(formatCart(await client.getCart()));
+    return json({ logged_in: false });
+  }),
+);
+
+const num = (v) => (v == null || v === "" ? undefined : Number(v));
+
+// Ítems de pedido: { id (línea del pedido), product_name, quantity, price, total?, format_name? }.
+// No traen product_id/format_id: para volver a comprar algo, buscarlo con search_products.
+function summarizeOrderItem(p) {
+  return {
+    name: (p.product_name ?? p.title ?? p.name ?? "").trim() || undefined,
+    format: p.format_name,
+    quantity: num(p.quantity),
+    price: num(p.price),
+    total: num(p.total),
+  };
+}
+
+function summarizeOrder(o) {
+  return {
+    id: o.id,
+    number: o.formatted_number,
+    status: o.status_name ?? o.status,
+    created_at: o.created_at,
+    delivery: o.human_friendly_delivery_date ?? o.delivery_date,
+    total: num(o.total),
+    products_count: o.products_count ?? o.products?.length,
+    products: Array.isArray(o.products) ? o.products.map(summarizeOrderItem) : undefined,
+  };
+}
+
+server.registerTool(
+  "list_orders",
+  {
+    title: "Mis pedidos",
+    description:
+      "Lista los pedidos anteriores del usuario logueado (paginado, 20 por página, del más nuevo al más " +
+      "viejo), con sus productos. Sin fechas trae todo el historial. Los productos vienen por nombre: para " +
+      "volver a agregarlos al carrito, buscarlos con search_products. Requiere login.",
+    inputSchema: {
+      page: z.number().int().min(1).default(1),
+      date_from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("YYYY-MM-DD (default: todo el historial)"),
+      date_to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("YYYY-MM-DD (default: hoy)"),
+    },
+    annotations: { readOnlyHint: true },
+  },
+  wrap(async ({ page, date_from, date_to }) => {
+    // El sitio espera dd/mm/aaaa y, sin filtros, solo muestra los últimos 3 meses.
+    const toSite = (iso) => iso.split("-").reverse().join("/");
+    const today = new Date().toLocaleDateString("en-CA", { timeZone: "America/Argentina/Cordoba" });
+    const props = await client.getOrdersPage({
+      page,
+      dateFrom: toSite(date_from ?? "2015-01-01"),
+      dateTo: toSite(date_to ?? today),
+    });
+    const orders = props.orders ?? {};
+    return json({
+      total: orders.total,
+      page: orders.current_page ?? page,
+      last_page: orders.last_page,
+      filters: props.filters,
+      orders: (orders.data ?? []).map(summarizeOrder),
+    });
+  }),
+);
+
+server.registerTool(
+  "get_order",
+  {
+    title: "Detalle de un pedido",
+    description: "Muestra el detalle completo de uno de los pedidos del usuario (id de list_orders). Requiere login.",
+    inputSchema: { order_id: z.union([z.number().int(), z.string()]) },
+    annotations: { readOnlyHint: true },
+  },
+  wrap(async ({ order_id }) => {
+    const o = await client.getOrder(order_id);
+    if (!o) throw new Error("Pedido no encontrado");
+    return json({
+      ...summarizeOrder(o),
+      subtotal: num(o.subtotal),
+      payment_method: o.payment_method_name,
+      delivery_cost: num(o.delivery_cost),
+      discounts: o.discounts,
+      surcharges: o.surcharges,
+      address: o.address,
+      time: o.time,
+      comment: o.comment,
+      status_history: o.status_history,
+    });
   }),
 );
 

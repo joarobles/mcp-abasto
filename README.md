@@ -18,7 +18,22 @@ No confirma ni paga pedidos. Arma el carrito como invitado y devuelve un link
 | `clear_cart` | Vacía el carrito. |
 | `get_cart_link` | Devuelve el link para abrir el carrito en el navegador. |
 | `load_shared_cart` | Carga un carrito a partir de un link `/carrito?c=…`. |
-| `new_cart` | Descarta la sesión y arranca un carrito nuevo. |
+| `login_start` | Envía un código de 6 dígitos a tu email. |
+| `login_verify` | Verifica el código e inicia la sesión. |
+| `whoami` | Dice si hay sesión iniciada y con qué cuenta. |
+| `logout` | Borra la sesión guardada. |
+| `list_orders` | Lista tus pedidos anteriores con sus productos (requiere login). |
+| `get_order` | Muestra el detalle de un pedido (requiere login). |
+
+### Login
+
+El login usa el mismo código por email que pide el checkout del sitio: le pasás tu email a
+`login_start`, te llega un código y se lo das a `login_verify`. No se usan contraseñas, y el login
+con Auth0 / Google del sitio no se automatiza. Las herramientas de pedidos solo leen: no hay
+herramientas para confirmar, cancelar ni repetir pedidos.
+
+**Ojo:** después del login, `~/.mcp-abasto/session.json` guarda una cookie de sesión que da acceso a
+tu cuenta. El archivo se crea con permisos `600`. Con `logout` se borra.
 
 La cantidad se cuenta en unidades del formato elegido. Por ejemplo, 2 × "Kilogramo" = 2 kg y 1 × "Caja" (18 kg) = 18 kg.
 
@@ -63,5 +78,7 @@ El sitio está hecho en Laravel + Inertia. Las rutas salen de la tabla de Ziggy 
 - `POST /api/cart/item` con `{id, format_id, quantity}` o `{items:[…]}`: fija cantidades. Requiere el header `X-XSRF-TOKEN`. Devuelve un `cart_share`.
 - `POST /api/cart/share`: marca el carrito como compartido.
 - `GET /carrito?c=CODIGO`: carga ese carrito en la sesión de quien abre el link.
+- `POST /api/checkout/otp/send` `{email}` / `POST /api/checkout/otp/verify` `{email, otp}`: login con código.
+- `GET /compras?page=…` y `GET /compras/{id}` con `X-Inertia: true`: pedidos (`props.orders`, `props.order`).
 
 Cada cambio en el carrito genera un código de link nuevo. Cada link es una foto del carrito en ese momento, así que hay que pedirlo después del último cambio.

@@ -10,6 +10,15 @@ const BASE_URL = process.env.ABASTO_BASE_URL ?? "https://www.abastovirtual.com";
 const SESSION_FILE =
   process.env.ABASTO_SESSION_FILE ?? path.join(os.homedir(), ".mcp-abasto", "session.json");
 
+export class NotLoggedInError extends Error {
+  constructor() {
+    super("No hay sesión iniciada en Abasto Virtual. Usá login_start con tu email y después login_verify con el código.");
+    this.name = "NotLoggedInError";
+  }
+}
+
+const INERTIA_HEADERS = { "X-Inertia": "true", Accept: "text/html, application/xhtml+xml" };
+
 export class AbastoClient {
   constructor({ baseUrl = BASE_URL, sessionFile = SESSION_FILE } = {}) {
     this.baseUrl = baseUrl;
@@ -93,7 +102,23 @@ export class AbastoClient {
     this.#storeCookies(res);
     const text = await res.text();
     if (!res.ok) {
-      throw new Error(`${method} ${url.pathname} → HTTP ${res.status}: ${text.slice(0, 300)}`);
+      // Redirección al login (Laravel 302 o Inertia 409 con X-Inertia-Location).
+      const location = res.headers.get("location") ?? res.headers.get("x-inertia-location") ?? "";
+      if (
+        res.status === 401 ||
+        ((res.status >= 300 && res.status < 400) || res.status === 409) &&
+          /\/login|auth\.abastovirtual\.com/.test(location)
+      ) {
+        throw new NotLoggedInError();
+      }
+      let message = text.slice(0, 300);
+      try {
+        const j = JSON.parse(text);
+        if (j?.message) message = j.message;
+      } catch {
+        // no JSON
+      }
+      throw new Error(`${method} ${url.pathname} → HTTP ${res.status}: ${message}`);
     }
     try {
       return JSON.parse(text);
@@ -123,7 +148,7 @@ export class AbastoClient {
   async getCategories() {
     // Página Inertia: devuelve las props (incluye la lista de categorías) como JSON.
     const data = await this.request("GET", "/productos/verduleria", {
-      headers: { "X-Inertia": "true", Accept: "text/html, application/xhtml+xml" },
+      headers: INERTIA_HEADERS,
     });
     return data?.props?.categories ?? [];
   }
@@ -192,5 +217,48 @@ export class AbastoClient {
     this.cookies.clear();
     this.cartShare = null;
     this.#save();
+  }
+
+  // ---- Login (código de verificación por email, el mismo flujo que usa el checkout) ----
+
+  /** Envía un código de 6 dígitos al email. */
+  sendLoginCode(email) {
+    return this.request("POST", "/api/checkout/otp/send", { body: { email: email.trim().toLowerCase() } });
+  }
+
+  /** Verifica el código. Si es correcto, la sesión queda asociada al usuario. */
+  verifyLoginCode(email, code) {
+    return this.request("POST", "/api/checkout/otp/verify", {
+      body: { email: email.trim().toLowerCase(), otp: String(code).trim() },
+    });
+  }
+
+  // ---- Pedidos (requieren sesión iniciada) ----
+
+  /** Props Inertia de /compras: { auth, orders: {data, current_page, last_page}, filters, cartConflict, … } */
+  async getOrdersPage({ page = 1, dateFrom, dateTo, status } = {}) {
+    const data = await this.request("GET", "/compras", {
+      headers: INERTIA_HEADERS,
+      query: { page, date_from: dateFrom, date_to: dateTo, order_status: status },
+    });
+    return data?.props ?? {};
+  }
+
+  async getOrder(id) {
+    const data = await this.request("GET", `/compras/${encodeURIComponent(id)}`, {
+      headers: INERTIA_HEADERS,
+    });
+    return data?.props?.order;
+  }
+
+  /** Devuelve el usuario logueado o null. */
+  async whoami() {
+    try {
+      const props = await this.getOrdersPage();
+      return props?.auth?.user ?? null;
+    } catch (e) {
+      if (e instanceof NotLoggedInError) return null;
+      throw e;
+    }
   }
 }
